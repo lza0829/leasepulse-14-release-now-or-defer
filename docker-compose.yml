@@ -1,0 +1,14 @@
+name: leasepulse
+
+services:
+  api:
+    build: ./backend
+    ports: ["13800:13800"]
+    environment:
+      LEASEPULSE_DB: /data/leasepulse.db
+    volumes:
+      - ./data:/data
+  web:
+    build: ./frontend
+    ports: ["8800:80"]
+    depends_on: [api]
