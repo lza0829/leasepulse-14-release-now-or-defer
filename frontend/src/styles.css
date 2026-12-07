@@ -139,3 +139,7 @@ th { color: var(--mint); font-weight: 600; }
   .rail { height: auto; position: relative; }
   .seam-grid { grid-template-columns: 1fr; }
 }
+
+.sub { font-family: var(--display); font-size: 18px; margin: 0 0 12px; }
+.hint { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.msg.bad { color: var(--danger); border-color: #6b2a2a; background: rgba(255,107,107,0.08); }

@@ -11,6 +11,145 @@ def policy(conn) -> dict:
     return row(conn.execute("SELECT * FROM policy WHERE id=1").fetchone())
 
 
+# ---- 释址生效口 ----------------------------------------------------------
+# 只有两档：
+#   当拍释放：释址即结束生效绑定、占用映该号已空，原到期前允许未绑定客户端 Offer。
+#   预约释意：原到期前授址侧仍按生效占号（占用映仍占），不得 Offer；
+#             越过原到期后才落成已释址、占用映空、可 Offer。
+# 每笔释址在落账时抄下当前档与租约原到期，之后不随口翻转；口只影响新释址。
+RELEASE_LIVE = "当拍释放"
+RELEASE_DEFERRED = "预约释意"
+RELEASE_MODES = (RELEASE_LIVE, RELEASE_DEFERRED)
+
+# 授址簿里仍算生效占号的租约态；释意预约在原到期前也按占号算。
+ACTIVE_LEASE_STATES = ("绑定", "续租中", "将到期")
+OCCUPYING_LEASE_STATES = ACTIVE_LEASE_STATES + ("释意预约",)
+OCCUPYING_SQL = "('绑定','续租中','将到期','释意预约')"  # 生效占号全集，供 SQL 复用
+RELEASED_LEASE_STATES = ("已释址", "已回收")
+
+
+def _release_port_row(conn) -> dict:
+    r = conn.execute("SELECT * FROM release_mode WHERE id=1").fetchone()
+    if not r:
+        conn.execute(
+            "INSERT INTO release_mode(id, mode, at) VALUES (1,?,?)",
+            (RELEASE_LIVE, now()),
+        )
+        r = conn.execute("SELECT * FROM release_mode WHERE id=1").fetchone()
+    return row(r)
+
+
+def _release_rows(conn) -> list[dict]:
+    return rows(
+        conn.execute(
+            """SELECT rl.id, rl.lease_id, rl.client_id, rl.pool_id, rl.ip,
+                      rl.orig_expire_at, rl.mode, rl.at,
+                      l.state AS lease_state
+               FROM releases rl JOIN leases l ON l.id = rl.lease_id
+               ORDER BY rl.id DESC"""
+        ).fetchall()
+    )
+
+
+def settle_releases(conn) -> None:
+    """把已过原到期的预约释意落成真正的释址；当拍释放落账时已即时生效。"""
+    ts = now()
+    for rel in conn.execute(
+        "SELECT * FROM releases WHERE mode=? AND orig_expire_at<=?",
+        (RELEASE_DEFERRED, ts),
+    ).fetchall():
+        lease = row(conn.execute("SELECT * FROM leases WHERE id=?", (rel["lease_id"],)).fetchone())
+        if not lease or lease["state"] == "已回收":
+            continue
+        if lease["state"] != "已释址":
+            conn.execute("UPDATE leases SET state='已释址' WHERE id=?", (rel["lease_id"],))
+            conn.execute(
+                "UPDATE occupancy SET state='空', lease_id=NULL, client_mac=NULL, at=? WHERE ip=?",
+                (ts, rel["ip"]),
+            )
+            log(conn, "释址", f"预约释意越原到期落成 lease={rel['lease_id']} ip={rel['ip']}")
+
+
+def _release_port_payload(conn) -> dict:
+    port = _release_port_row(conn)
+    rels = _release_rows(conn)
+    return {
+        "档": port["mode"],
+        "释义": "当拍释放：释址即释放主机号" if port["mode"] == RELEASE_LIVE else "预约释意：原到期前仍占号，越过原到期才释放",
+        "可拨档": list(RELEASE_MODES),
+        "释址笔数": len(rels),
+        "钉于": port["at"],
+        "释址账": rels,
+    }
+
+
+def get_release_port() -> dict:
+    with db() as conn:
+        settle_releases(conn)
+        return _release_port_payload(conn)
+
+
+def set_release_port(mode: str) -> dict:
+    if mode not in RELEASE_MODES:
+        raise ValueError("释址生效口只认「当拍释放」或「预约释意」两档")
+    with db() as conn:
+        settle_releases(conn)
+        conn.execute("UPDATE release_mode SET mode=?, at=? WHERE id=1", (mode, now()))
+        log(conn, "释址口", f"拨档 → {mode}")
+        payload = _release_port_payload(conn)
+        conn.commit()
+        return payload
+
+
+def release_lease(lease_id: int) -> dict:
+    """授址簿主动释址入口。一笔释址只按落账时抄下的档生效一次。"""
+    with db() as conn:
+        settle_releases(conn)
+        lease = row(conn.execute("SELECT * FROM leases WHERE id=?", (lease_id,)).fetchone())
+        if not lease:
+            raise ValueError("无此租约")
+        if lease["state"] in RELEASED_LEASE_STATES:
+            raise ValueError("该租约已离开生效绑定，不能重复释址")
+        if conn.execute("SELECT 1 FROM releases WHERE lease_id=?", (lease_id,)).fetchone():
+            raise ValueError("该租约已有释址账，同一次释址只许一种生效")
+        ts = now()
+        if lease["expire_at"] <= ts:
+            raise ValueError("租约已过原到期，应走到期镰回收，不得倒用主动释址口")
+        if lease["state"] not in ACTIVE_LEASE_STATES:
+            raise ValueError(f"租约态 {lease['state']} 不在生效绑定，不能释址")
+        mode = _release_port_row(conn)["mode"]
+        conn.execute(
+            """INSERT INTO releases(lease_id, client_id, pool_id, ip, orig_expire_at, mode, at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (lease_id, lease["client_id"], lease["pool_id"], lease["ip"], lease["expire_at"], mode, ts),
+        )
+        if mode == RELEASE_LIVE:
+            conn.execute("UPDATE leases SET state='已释址' WHERE id=?", (lease_id,))
+            conn.execute(
+                "UPDATE occupancy SET state='空', lease_id=NULL, client_mac=NULL, at=? WHERE ip=?",
+                (ts, lease["ip"]),
+            )
+            log(conn, "释址", f"当拍释放 lease={lease_id} ip={lease['ip']} 原到期={lease['expire_at']}")
+        else:
+            # 预约释意：原到期前仍是生效占号，占用映不动，到期后才由 settle_releases 落成。
+            conn.execute("UPDATE leases SET state='释意预约' WHERE id=?", (lease_id,))
+            log(conn, "释址", f"预约释意 lease={lease_id} ip={lease['ip']} 原到期={lease['expire_at']}")
+        return {
+            "结果": "完成",
+            "租约ID": lease_id,
+            "IP": lease["ip"],
+            "原到期": lease["expire_at"],
+            "释址档": mode,
+            "生效": "已释放" if mode == RELEASE_LIVE else "原到期前仍占号",
+        }
+
+
+def list_releases() -> list[dict]:
+    with db() as conn:
+        settle_releases(conn)
+        return _release_rows(conn)
+
+
 def list_pools() -> list[dict]:
     with db() as conn:
         return rows(conn.execute("SELECT * FROM pools ORDER BY id").fetchall())
@@ -28,7 +167,16 @@ def list_offers() -> list[dict]:
 
 def list_leases() -> list[dict]:
     with db() as conn:
-        return rows(conn.execute("SELECT * FROM leases ORDER BY id DESC").fetchall())
+        settle_releases(conn)
+        base = rows(
+            conn.execute(
+                """SELECT l.*, rl.mode AS release_mode, rl.orig_expire_at AS release_orig_expire_at,
+                          rl.at AS release_at
+                   FROM leases l LEFT JOIN releases rl ON rl.lease_id = l.id
+                   ORDER BY l.id DESC"""
+            ).fetchall()
+        )
+        return base
 
 
 def list_renewals() -> list[dict]:
@@ -73,10 +221,11 @@ def set_policy(fields: dict) -> dict:
         return policy(conn)
 
 
-def _used_hosts(conn, pool_id: int) -> set[int]:
+def _used_hosts(conn, pool) -> set[int]:
+    pool_id = pool["id"]
     used = set()
     for r in conn.execute(
-        "SELECT ip FROM leases WHERE pool_id=? AND state IN ('绑定','续租中','将到期')",
+        f"SELECT ip FROM leases WHERE pool_id=? AND state IN {OCCUPYING_SQL}",
         (pool_id,),
     ):
         used.add(int(r["ip"].rsplit(".", 1)[-1]))
@@ -85,12 +234,17 @@ def _used_hosts(conn, pool_id: int) -> set[int]:
         (pool_id,),
     ):
         used.add(int(r["ip"].rsplit(".", 1)[-1]))
+    for r in conn.execute(
+        "SELECT ip FROM occupancy WHERE state IN ('占用','冲突')",
+    ):
+        if r["ip"].startswith(pool["network"] + "."):
+            used.add(int(r["ip"].rsplit(".", 1)[-1]))
     return used
 
 
 def _pick_ip(conn, pool: dict, client: dict) -> str | None:
     pol = policy(conn)
-    used = _used_hosts(conn, pool["id"])
+    used = _used_hosts(conn, pool)
     if pol.get("sticky_ip") == "是":
         last = row(
             conn.execute(
@@ -140,7 +294,7 @@ def discover(client_id: int, xid: str) -> dict:
                     "INSERT OR REPLACE INTO occupancy(ip, lease_id, client_mac, state, at) VALUES (?,?,?,?,?)",
                     (ip, None, "冲突探测", "冲突", now()),
                 )
-                used = _used_hosts(conn, pool["id"])
+                used = _used_hosts(conn, pool)
                 used.add(int(ip.rsplit(".", 1)[-1]))
                 ip = None
                 for host in range(pool["start_host"], pool["end_host"] + 1):
@@ -183,6 +337,24 @@ def request_ack(offer_id: int, requested_ip: str | None = None) -> dict:
             )
             log(conn, "拒授", f"NAK offer={offer_id}")
             return {"结果": "拒授", "说明": "Request与Offer不符"}
+        occ = row(conn.execute("SELECT * FROM occupancy WHERE ip=?", (off["ip"],)).fetchone())
+        held = conn.execute(
+            f"SELECT 1 FROM leases WHERE ip=? AND state IN {OCCUPYING_SQL} LIMIT 1",
+            (off["ip"],),
+        ).fetchone()
+        if held or (occ and occ["state"] in ("占用", "冲突")):
+            # 生效占号（含预约释意原到期前仍占）挡 Ack
+            conn.execute(
+                "INSERT INTO naks(client_id, reason, at) VALUES (?,?,?)",
+                (off["client_id"], f"Request地址{off['ip']}仍被占用", now()),
+            )
+            conn.execute("UPDATE offers SET state='作废' WHERE id=?", (offer_id,))
+            conn.execute(
+                "UPDATE half_nego SET state='失败' WHERE offer_id=? AND state='进行中'",
+                (offer_id,),
+            )
+            log(conn, "拒授", f"NAK offer={offer_id} ip={off['ip']} 仍占")
+            return {"结果": "拒授", "说明": "Request地址仍被占用"}
         lease_sec = int(pol["lease_sec"])
         t1 = int(lease_sec * float(pol["t1_ratio"]))
         t2 = int(lease_sec * float(pol["t2_ratio"]))
@@ -219,9 +391,10 @@ def request_ack(offer_id: int, requested_ip: str | None = None) -> dict:
 
 def renew(lease_id: int, kind: str = "T1") -> dict:
     with db() as conn:
+        settle_releases(conn)
         pol = policy(conn)
         lease = row(conn.execute("SELECT * FROM leases WHERE id=?", (lease_id,)).fetchone())
-        if not lease or lease["state"] in ("已回收",):
+        if not lease or lease["state"] in RELEASED_LEASE_STATES or lease["state"] == "释意预约":
             raise ValueError("无有效租约")
         if pol.get("early_renew") == "否" and kind == "提前":
             conn.execute(
@@ -255,11 +428,21 @@ def renew(lease_id: int, kind: str = "T1") -> dict:
 
 def expire_reclaim(lease_id: int) -> dict:
     with db() as conn:
+        settle_releases(conn)
         lease = row(conn.execute("SELECT * FROM leases WHERE id=?", (lease_id,)).fetchone())
         if not lease:
             raise ValueError("无此租约")
+        if lease["state"] == "已释址":
+            raise ValueError("该租约已经主动释址，不得用到期镰代替释址口")
+        if lease["state"] == "释意预约":
+            raise ValueError("预约释意仍未到原到期，占号不动；越过原到期后自动落成释址")
+        if lease["state"] == "已回收":
+            raise ValueError("该租约已回收")
         conn.execute("UPDATE leases SET state='已回收' WHERE id=?", (lease_id,))
-        conn.execute("DELETE FROM occupancy WHERE lease_id=?", (lease_id,))
+        conn.execute(
+            "UPDATE occupancy SET state='空', lease_id=NULL, client_mac=NULL, at=? WHERE ip=?",
+            (now(), lease["ip"]),
+        )
         log(conn, "回收", f"lease={lease_id} ip={lease['ip']}")
         return {"结果": "完成", "IP": lease["ip"]}
 
@@ -278,9 +461,10 @@ def abandon_half(half_id: int) -> dict:
 
 def verify_snapshot() -> dict:
     with db() as conn:
+        settle_releases(conn)
         leases = rows(
             conn.execute(
-                "SELECT id, ip, state, client_id FROM leases WHERE state IN ('绑定','续租中','将到期')"
+                f"SELECT id, ip, state, client_id FROM leases WHERE state IN {OCCUPYING_SQL}"
             ).fetchall()
         )
         occ = rows(conn.execute("SELECT * FROM occupancy").fetchall())

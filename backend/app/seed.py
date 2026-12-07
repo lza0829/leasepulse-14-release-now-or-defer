@@ -6,6 +6,12 @@ from app.services.common import add_seconds, now
 def seed_if_empty() -> None:
     init_schema()
     with db() as conn:
+        # 释址生效口默认档：当拍释放（与种子租约无关，老库也补上）
+        if not conn.execute("SELECT COUNT(*) AS c FROM release_mode").fetchone()["c"]:
+            conn.execute(
+                "INSERT INTO release_mode(id, mode, at) VALUES (1,?,?)",
+                ("当拍释放", now()),
+            )
         n = conn.execute("SELECT COUNT(*) AS c FROM pools").fetchone()["c"]
         if n:
             return

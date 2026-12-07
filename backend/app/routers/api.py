@@ -35,6 +35,10 @@ class IdBody(BaseModel):
     ID: int
 
 
+class ReleaseModeBody(BaseModel):
+    档: str
+
+
 @router.get("/网段池")
 def pools():
     return svc.list_pools()
@@ -69,6 +73,33 @@ def request_ack(body: RequestBody):
 @router.get("/授址簿")
 def leases():
     return svc.list_leases()
+
+
+@router.get("/授址簿/释址口")
+def release_port():
+    return svc.get_release_port()
+
+
+@router.post("/授址簿/释址口")
+def release_port_set(body: ReleaseModeBody):
+    try:
+        return svc.set_release_port(body.档)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/授址簿/释址")
+def release_lease(body: IdBody):
+    """主动释址入口：分档生效，一笔只落一种。"""
+    try:
+        return svc.release_lease(body.ID)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/授址簿/释址账")
+def releases():
+    return svc.list_releases()
 
 
 @router.get("/续租鼓")

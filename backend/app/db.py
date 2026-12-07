@@ -112,5 +112,20 @@ def init_schema() -> None:
               detail TEXT NOT NULL,
               at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS release_mode(
+              id INTEGER PRIMARY KEY CHECK(id=1),
+              mode TEXT NOT NULL CHECK(mode IN ('当拍释放','预约释意')),
+              at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS releases(
+              id INTEGER PRIMARY KEY,
+              lease_id INTEGER NOT NULL UNIQUE REFERENCES leases(id),
+              client_id INTEGER NOT NULL REFERENCES clients(id),
+              pool_id INTEGER NOT NULL REFERENCES pools(id),
+              ip TEXT NOT NULL,
+              orig_expire_at TEXT NOT NULL,
+              mode TEXT NOT NULL CHECK(mode IN ('当拍释放','预约释意')),
+              at TEXT NOT NULL
+            );
             '''
         )
